@@ -3,6 +3,15 @@
     <channel>
         <title>USB-C Speed</title>
         <item>
+            <title>2.3.2</title>
+            <pubDate>Sat, 28 Nov 2026 17:54:52 +0800</pubDate>
+            <sparkle:version>23</sparkle:version>
+            <sparkle:shortVersionString>2.3.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <link>https://owenzhao.github.io/USB-C-Speed/</link>
+            <enclosure url="https://github.com/owenzhao/USB-C-Speed/releases/download/release-2.3.2/USB-C.Speed-2.3.2-build23.zip" length="4043518" type="application/octet-stream" sparkle:edSignature="qBtelq4uuw4sRkP0RGSTzvrUCqioYKY1HjEOa9xVdJvgZpji+2i1w2H1SE5OPMwNwqbnkc42bwQCPEOSJwi9Ag=="/>
+        </item>
+        <item>
             <title>2.3.1</title>
             <pubDate>Mon, 05 Oct 2026 20:45:11 +0800</pubDate>
             <sparkle:version>22</sparkle:version>
