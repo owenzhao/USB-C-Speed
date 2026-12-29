@@ -1,0 +1,552 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/release-notes/**"
+      - ".github/scripts/**"
+      - ".github/workflows/release.yml"
+      - "THIRD_PARTY_NOTICES.md"
+      - "USB-C Speed.xcodeproj/project.pbxproj"
+      - "scripts/update-smartmontools.sh"
+      - "vendor/smartmontools/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  MINIMUM_SYSTEM_VERSION: "26.0"
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read app version
+        id: meta
+        run: |
+          set -euo pipefail
+          read -r VERSION BUILD <<< "$(python3 .github/scripts/project-version.py)"
+          TAG="release-$VERSION"
+          ASSET="USB-C.Speed-$VERSION-build$BUILD.zip"
+          TITLE="USB-C Speed $VERSION (Build $BUILD)"
+          NOTES=".github/release-notes/$VERSION.md"
+          if [ ! -f "$NOTES" ]; then
+            NOTES="$RUNNER_TEMP/release-notes.md"
+            {
+              echo "## What's New"
+              echo
+              echo "- Version $VERSION (Build $BUILD)."
+            } > "$NOTES"
+          fi
+          {
+            echo "version=$VERSION"
+            echo "build=$BUILD"
+            echo "tag=$TAG"
+            echo "asset=$ASSET"
+            echo "title=$TITLE"
+            echo "notes=$NOTES"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $TITLE as $TAG with asset $ASSET"
+
+      - name: Check existing release state
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VIEW_ERR="$RUNNER_TEMP/release-view.err"
+          set +e
+          DRAFT=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>"$VIEW_ERR")
+          VIEW_RC=$?
+          set -e
+          if [ "$VIEW_RC" -eq 0 ]; then
+            if [ "$DRAFT" = "true" ]; then
+              STATE=draft
+            else
+              STATE=published
+            fi
+          elif grep -q 'release not found' "$VIEW_ERR"; then
+            STATE=missing
+          else
+            cat "$VIEW_ERR" >&2
+            echo "Could not determine the state of release $TAG" >&2
+            exit 1
+          fi
+          echo "state=$STATE" >> "$GITHUB_OUTPUT"
+          echo "Release $TAG state: $STATE"
+
+      - name: Resolve Sparkle signing tools
+        env:
+          DERIVED: ${{ runner.temp }}/usbc-release-build
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project "USB-C Speed.xcodeproj" \
+            -scheme "USB-C Speed" \
+            -derivedDataPath "$DERIVED"
+          SIGN_UPDATE="$(find "$DERIVED/SourcePackages/artifacts" -type f -path '*/Sparkle/bin/sign_update' -print -quit)"
+          if [ -z "$SIGN_UPDATE" ]; then
+            echo "Sparkle sign_update was not found in the resolved packages" >&2
+            exit 1
+          fi
+          echo "Using $SIGN_UPDATE"
+          {
+            echo "SIGN_UPDATE=$SIGN_UPDATE"
+            echo "DERIVED=$DERIVED"
+          } >> "$GITHUB_ENV"
+
+      - name: Import Developer ID certificate
+        if: steps.state.outputs.state != 'published'
+        env:
+          P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KEYCHAIN="$RUNNER_TEMP/usbc-signing.keychain-db"
+          P12="$RUNNER_TEMP/developer-id.p12"
+          KC_PASSWORD="$(openssl rand -hex 24)"
+          trap 'rm -f "$P12"' EXIT
+          printf '%s' "$P12_BASE64" | python3 -c 'import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))' > "$P12"
+          security create-keychain -p "$KC_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PASSWORD" "$KEYCHAIN"
+          security import "$P12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASSWORD" "$KEYCHAIN" > /dev/null
+          echo "Signing identities in the temporary keychain:"
+          security find-identity -v -p codesigning "$KEYCHAIN"
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '$2 ~ /^Developer ID Application: / {print $2}' | sort -u)"
+          COUNT="$(printf '%s\n' "$IDENTITY" | grep -c . || true)"
+          if [ "$COUNT" -ne 1 ]; then
+            echo "Expected exactly one valid Developer ID Application identity, found $COUNT" >&2
+            exit 1
+          fi
+          {
+            echo "SIGN_IDENTITY=$IDENTITY"
+            echo "SIGN_KEYCHAIN=$KEYCHAIN"
+          } >> "$GITHUB_ENV"
+
+      - name: Build unsigned universal app
+        if: steps.state.outputs.state != 'published'
+        env:
+          DERIVED: ${{ runner.temp }}/usbc-release-build
+        run: |
+          set -euo pipefail
+          xcodebuild -project "USB-C Speed.xcodeproj" -scheme "USB-C Speed" -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$DERIVED" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM=96NM39SGJ5 \
+            ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+            build
+          APP="$DERIVED/Build/Products/Release/USB-C Speed.app"
+          if [ ! -d "$APP" ]; then
+            echo "Release build did not produce $APP" >&2
+            exit 1
+          fi
+          echo "APP_PATH=$APP" >> "$GITHUB_ENV"
+
+      - name: Verify unsigned build
+        if: steps.state.outputs.state != 'published'
+        run: bash .github/scripts/verify-build.sh "$APP_PATH"
+
+      - name: Sign with Developer ID
+        if: steps.state.outputs.state != 'published'
+        run: |
+          set -euo pipefail
+          B="$APP_PATH/Contents/Frameworks/Sparkle.framework/Versions/Current"
+          SIGN=(codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN")
+          for xpc in "$B"/XPCServices/*.xpc; do
+            "${SIGN[@]}" --preserve-metadata=entitlements "$xpc"
+          done
+          "${SIGN[@]}" "$B/Autoupdate"
+          "${SIGN[@]}" "$B/Updater.app"
+          "${SIGN[@]}" "$B"
+          "${SIGN[@]}" "$APP_PATH/Contents/Resources/smartmontools/smartctl"
+          "${SIGN[@]}" --entitlements "USB-C Speed/USB_C_Speed.entitlements" "$APP_PATH"
+
+      - name: Verify Developer ID signatures
+        if: steps.state.outputs.state != 'published'
+        run: bash .github/scripts/verify-app.sh "$APP_PATH"
+
+      - name: Notarize app
+        if: steps.state.outputs.state != 'published'
+        env:
+          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+          NOTARY_API_PRIVATE_KEY: ${{ secrets.NOTARY_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          KEY="$RUNNER_TEMP/AuthKey.p8"
+          ZIP="$RUNNER_TEMP/usbc-notarize.zip"
+          RESULT="$RUNNER_TEMP/notary-result.json"
+          trap 'rm -f "$KEY" "$ZIP"' EXIT
+          printf '%s' "$NOTARY_API_PRIVATE_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$ZIP"
+          NOTARY_ARGS=(--key "$KEY" --key-id "$NOTARY_API_KEY_ID" --issuer "$NOTARY_API_ISSUER_ID")
+          set +e
+          xcrun notarytool submit "$ZIP" "${NOTARY_ARGS[@]}" --wait --output-format json > "$RESULT"
+          SUBMIT_RC=$?
+          set -e
+          cat "$RESULT" || true
+          STATUS="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("status", ""))' "$RESULT" 2>/dev/null || true)"
+          if [ "$SUBMIT_RC" -ne 0 ] || [ "$STATUS" != "Accepted" ]; then
+            SUBMISSION_ID="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("id", ""))' "$RESULT" 2>/dev/null || true)"
+            if [ -n "$SUBMISSION_ID" ]; then
+              echo "Notarization log for $SUBMISSION_ID:"
+              xcrun notarytool log "$SUBMISSION_ID" "${NOTARY_ARGS[@]}" || true
+            fi
+            echo "Notarization failed (status '$STATUS', exit $SUBMIT_RC)" >&2
+            exit 1
+          fi
+          echo "Notarization accepted."
+
+      - name: Staple and package final archive
+        if: steps.state.outputs.state != 'published'
+        env:
+          ASSET: ${{ steps.meta.outputs.asset }}
+        run: |
+          set -euo pipefail
+          xcrun stapler staple "$APP_PATH"
+          xcrun stapler validate "$APP_PATH"
+          FINAL_ZIP="$RUNNER_TEMP/$ASSET"
+          rm -f "$FINAL_ZIP"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$FINAL_ZIP"
+          CHECK="$RUNNER_TEMP/final-archive-check"
+          rm -rf "$CHECK"
+          mkdir -p "$CHECK"
+          ditto -x -k "$FINAL_ZIP" "$CHECK"
+          PKG_APP="$CHECK/USB-C Speed.app"
+          if [ ! -d "$PKG_APP" ]; then
+            echo "Final archive does not contain USB-C Speed.app" >&2
+            exit 1
+          fi
+          bash .github/scripts/verify-app.sh "$PKG_APP"
+          xcrun stapler validate "$PKG_APP"
+          spctl --assess --type execute --verbose=4 "$PKG_APP"
+          echo "FINAL_ZIP=$FINAL_ZIP" >> "$GITHUB_ENV"
+          echo "Final archive: $(basename "$FINAL_ZIP") ($(stat -f %z "$FINAL_ZIP") bytes)"
+
+      - name: Download published release asset
+        if: steps.state.outputs.state == 'published'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --json assets --jq '.assets[].name' | grep -Fxq "$ASSET"; then
+            echo "Published release $TAG does not contain $ASSET; refusing to replace it" >&2
+            exit 1
+          fi
+          DEST="$RUNNER_TEMP/published"
+          mkdir -p "$DEST"
+          gh release download "$TAG" --pattern "$ASSET" --dir "$DEST"
+          ZIP="$DEST/$ASSET"
+          if [ ! -s "$ZIP" ]; then
+            echo "Downloaded release asset is empty" >&2
+            exit 1
+          fi
+          echo "FINAL_ZIP=$ZIP" >> "$GITHUB_ENV"
+          echo "Recovering from published release asset $ASSET"
+
+      - name: Verify published archive
+        if: steps.state.outputs.state == 'published'
+        run: |
+          set -euo pipefail
+          CHECK="$RUNNER_TEMP/published-check"
+          rm -rf "$CHECK"
+          mkdir -p "$CHECK"
+          ditto -x -k "$FINAL_ZIP" "$CHECK"
+          PKG_APP="$CHECK/USB-C Speed.app"
+          if [ ! -d "$PKG_APP" ]; then
+            echo "Published archive does not contain USB-C Speed.app" >&2
+            exit 1
+          fi
+          bash .github/scripts/verify-app.sh "$PKG_APP"
+          xcrun stapler validate "$PKG_APP"
+          spctl --assess --type execute --verbose=4 "$PKG_APP"
+
+      - name: Sign Sparkle update
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          KEY="$RUNNER_TEMP/sparkle-ed-key"
+          trap 'rm -f "$KEY"' EXIT
+          (umask 077; printf '%s' "$SPARKLE_ED_PRIVATE_KEY" > "$KEY")
+          OUT="$("$SIGN_UPDATE" --ed-key-file "$KEY" "$FINAL_ZIP")"
+          echo "$OUT"
+          SIG="$(printf '%s\n' "$OUT" | sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p')"
+          LEN="$(printf '%s\n' "$OUT" | sed -n 's/.* length="\([^"]*\)".*/\1/p')"
+          ACTUAL_LEN="$(stat -f %z "$FINAL_ZIP")"
+          if [ -z "$SIG" ]; then
+            echo "sign_update did not print an EdDSA signature" >&2
+            exit 1
+          fi
+          if [ "$LEN" != "$ACTUAL_LEN" ]; then
+            echo "sign_update reported length '$LEN', but the archive is $ACTUAL_LEN bytes" >&2
+            exit 1
+          fi
+          "$SIGN_UPDATE" --ed-key-file "$KEY" --verify "$FINAL_ZIP" "$SIG"
+          {
+            echo "ZIP_SIGNATURE=$SIG"
+            echo "ZIP_LENGTH=$LEN"
+          } >> "$GITHUB_ENV"
+          echo "Signed Sparkle update ($LEN bytes)"
+
+      - name: Publish GitHub release
+        if: steps.state.outputs.state != 'published'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ steps.state.outputs.state }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          NOTES: ${{ steps.meta.outputs.notes }}
+        run: |
+          set -euo pipefail
+          ASSET_NAME="$(basename "$FINAL_ZIP")"
+          LOCAL_SIZE="$(stat -f %z "$FINAL_ZIP")"
+          if [ "$STATE" = "missing" ]; then
+            gh release create "$TAG" --draft --title "$TITLE" --notes-file "$NOTES" --target main
+          elif [ "$STATE" = "draft" ]; then
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES"
+          else
+            echo "Unexpected release state '$STATE' for publishing" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" "$FINAL_ZIP" --clobber
+          FOUND=0
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            ASSET_SIZE="$(gh release view "$TAG" --json assets --jq '.assets[] | "\(.name) \(.size)"' | awk -v name="$ASSET_NAME" '$1 == name {print $2}')"
+            if [ "$ASSET_SIZE" = "$LOCAL_SIZE" ]; then
+              echo "Release asset $ASSET_NAME is present with $LOCAL_SIZE bytes"
+              FOUND=1
+              break
+            fi
+            echo "Waiting for release asset $ASSET_NAME (attempt $attempt/10)"
+            sleep 3
+          done
+          if [ "$FOUND" -ne 1 ]; then
+            echo "Release $TAG does not expose $ASSET_NAME with the expected size" >&2
+            exit 1
+          fi
+          gh release edit "$TAG" --draft=false --latest
+          echo "Published release $TAG"
+
+      - name: Confirm published release and public download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+        run: |
+          set -euo pipefail
+          GH_JSON="$RUNNER_TEMP/release-final.json"
+          gh release view "$TAG" --json isDraft,publishedAt,assets,tagName,url > "$GH_JSON"
+          ASSET_NAME="$(basename "$FINAL_ZIP")"
+          LOCAL_SIZE="$(stat -f %z "$FINAL_ZIP")"
+          python3 - "$GH_JSON" "$ASSET_NAME" "$LOCAL_SIZE" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          name = sys.argv[2]
+          size = int(sys.argv[3])
+          if data.get("isDraft") is not False:
+              raise SystemExit("release is still a draft")
+          if not data.get("publishedAt"):
+              raise SystemExit("release has no publishedAt timestamp")
+          assets = [asset for asset in data.get("assets", []) if asset.get("name") == name]
+          if len(assets) != 1:
+              raise SystemExit(f"release asset {name} is missing or duplicated")
+          if assets[0].get("size") != size:
+              raise SystemExit(f"release asset size {assets[0].get('size')} does not match {size}")
+          print(f"Release {data.get('tagName')} is public: {name} ({size} bytes)")
+          PY
+          ENCLOSURE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ASSET}"
+          DOWNLOAD="$RUNNER_TEMP/public-download.zip"
+          OK=0
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            rm -f "$DOWNLOAD"
+            if curl --fail --location --silent --show-error --retry 5 --retry-delay 3 --output "$DOWNLOAD" "$ENCLOSURE_URL" && cmp -s "$DOWNLOAD" "$FINAL_ZIP"; then
+              OK=1
+              break
+            fi
+            echo "Public asset $ASSET is not downloadable yet (attempt $attempt/10)"
+            sleep 5
+          done
+          if [ "$OK" -ne 1 ]; then
+            echo "Public download of $ENCLOSURE_URL did not match the final archive" >&2
+            exit 1
+          fi
+          echo "Public download matches the final archive: $ENCLOSURE_URL"
+          PUB_DATE="$(python3 -c 'import json, sys, datetime, email.utils; data = json.load(open(sys.argv[1], encoding="utf-8")); published = datetime.datetime.fromisoformat(data["publishedAt"].replace("Z", "+00:00")); print(email.utils.format_datetime(published.astimezone(datetime.timezone.utc)))' "$GH_JSON")"
+          {
+            echo "ENCLOSURE_URL=$ENCLOSURE_URL"
+            echo "PUB_DATE=$PUB_DATE"
+          } >> "$GITHUB_ENV"
+          echo "Feed URL: $ENCLOSURE_URL"
+          echo "Feed pubDate: $PUB_DATE"
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Update appcast on main
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD: ${{ steps.meta.outputs.build }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            git fetch --depth=1 origin "+refs/heads/main:refs/remotes/origin/main"
+            git checkout --detach origin/main
+            python3 .github/scripts/update-appcast.py appcast.xml \
+              --version "$VERSION" --build "$BUILD" \
+              --minimum-system-version "$MINIMUM_SYSTEM_VERSION" \
+              --url "$ENCLOSURE_URL" --length "$ZIP_LENGTH" --signature "$ZIP_SIGNATURE" \
+              --pub-date "$PUB_DATE"
+            if git diff --quiet -- appcast.xml; then
+              echo "appcast.xml on main is already current"
+              break
+            fi
+            git add appcast.xml
+            git commit -m "Update Sparkle appcast for $VERSION (build $BUILD)"
+            if git push origin HEAD:refs/heads/main; then
+              echo "Updated appcast.xml on main"
+              break
+            fi
+            echo "Push to main was rejected (attempt $attempt/3)"
+            sleep 5
+            if [ "$attempt" -eq 3 ]; then
+              echo "Failed to update appcast.xml on main" >&2
+              exit 1
+            fi
+          done
+
+      - name: Update appcast on website branch
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD: ${{ steps.meta.outputs.build }}
+        run: |
+          set -euo pipefail
+          WT="$RUNNER_TEMP/usbc-website-worktree"
+          rm -rf "$WT"
+          for attempt in 1 2 3; do
+            git fetch --depth=1 origin "+refs/heads/网站:refs/remotes/origin/网站"
+            if [ "$attempt" -eq 1 ]; then
+              git worktree add --detach "$WT" "origin/网站"
+            else
+              git -C "$WT" checkout --detach "origin/网站"
+            fi
+            python3 .github/scripts/update-appcast.py "$WT/appcast.xml" \
+              --version "$VERSION" --build "$BUILD" \
+              --minimum-system-version "$MINIMUM_SYSTEM_VERSION" \
+              --url "$ENCLOSURE_URL" --length "$ZIP_LENGTH" --signature "$ZIP_SIGNATURE" \
+              --pub-date "$PUB_DATE"
+            if git -C "$WT" diff --quiet -- appcast.xml; then
+              echo "appcast.xml on the website branch is already current"
+              break
+            fi
+            git -C "$WT" add appcast.xml
+            git -C "$WT" commit -m "Update Sparkle appcast for $VERSION (build $BUILD)"
+            if git -C "$WT" push origin "HEAD:refs/heads/网站"; then
+              echo "Updated appcast.xml on the website branch"
+              break
+            fi
+            echo "Push to the website branch was rejected (attempt $attempt/3)"
+            sleep 5
+            if [ "$attempt" -eq 3 ]; then
+              echo "Failed to update appcast.xml on the website branch" >&2
+              exit 1
+            fi
+          done
+
+      - name: Verify committed appcast files
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD: ${{ steps.meta.outputs.build }}
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin "+refs/heads/main:refs/remotes/origin/main" "+refs/heads/网站:refs/remotes/origin/网站"
+          git show "origin/main:appcast.xml" > "$RUNNER_TEMP/main-appcast.xml"
+          git show "origin/网站:appcast.xml" > "$RUNNER_TEMP/website-appcast.xml"
+          for file in "$RUNNER_TEMP/main-appcast.xml" "$RUNNER_TEMP/website-appcast.xml"; do
+            python3 .github/scripts/verify-appcast.py "$file" \
+              --version "$VERSION" --build "$BUILD" \
+              --url "$ENCLOSURE_URL" --length "$ZIP_LENGTH" --signature "$ZIP_SIGNATURE"
+          done
+
+      - name: Verify live Sparkle feed
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD: ${{ steps.meta.outputs.build }}
+        run: |
+          set -euo pipefail
+          FEED="https://owenzhao.github.io/USB-C-Speed/appcast.xml"
+          check() {
+            python3 .github/scripts/verify-appcast.py "$1" \
+              --version "$VERSION" --build "$BUILD" \
+              --url "$ENCLOSURE_URL" --length "$ZIP_LENGTH" --signature "$ZIP_SIGNATURE"
+          }
+          OK=0
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent --show-error --location --max-time 30 \
+                --header 'Cache-Control: no-cache' \
+                --output "$RUNNER_TEMP/live-appcast.xml" \
+                "$FEED?cachebust=${GITHUB_RUN_ID}-${attempt}"; then
+              if check "$RUNNER_TEMP/live-appcast.xml"; then
+                OK=1
+                break
+              fi
+            fi
+            echo "Waiting for the live feed to serve build $BUILD (cache-busted, attempt $attempt/30)"
+            sleep 10
+          done
+          if [ "$OK" -ne 1 ]; then
+            echo "The live feed did not serve build $BUILD" >&2
+            exit 1
+          fi
+          OK=0
+          for attempt in $(seq 1 40); do
+            if curl --fail --silent --show-error --location --max-time 30 \
+                --header 'Cache-Control: no-cache' \
+                --output "$RUNNER_TEMP/live-canonical-appcast.xml" \
+                "$FEED"; then
+              if check "$RUNNER_TEMP/live-canonical-appcast.xml"; then
+                OK=1
+                break
+              fi
+            fi
+            echo "Waiting for the canonical live feed URL to serve build $BUILD (attempt $attempt/40)"
+            sleep 10
+          done
+          if [ "$OK" -ne 1 ]; then
+            echo "The canonical live feed URL did not serve build $BUILD" >&2
+            exit 1
+          fi
+          echo "Live Sparkle feed is serving $VERSION (build $BUILD)"
+
+      - name: Write workflow summary
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD: ${{ steps.meta.outputs.build }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          {
+            echo "### USB-C Speed $VERSION (build $BUILD)"
+            echo
+            echo "- Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+            echo "- Sparkle feed: https://owenzhao.github.io/USB-C-Speed/appcast.xml"
+            echo "- Run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } >> "$GITHUB_STEP_SUMMARY"
