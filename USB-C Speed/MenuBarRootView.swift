@@ -11,6 +11,7 @@ import AppKit
 // MARK: - MenuBarRootView
 struct MenuBarRootView: View {
   let usbData: USBData
+  var drives: [DriveInfo] = []
   var onCheckForUpdates: () -> Void = {}
 
   @State private var showsDetailedView = false
@@ -73,9 +74,9 @@ struct MenuBarRootView: View {
   @ViewBuilder
   private var content: some View {
     if showsDetailedView {
-      USBDataView(usbData: usbData, allExpanded: $allExpanded)
+      USBDataView(usbData: usbData, drives: drives, allExpanded: $allExpanded)
     } else {
-      SimplifiedUSBDataView(usbData: usbData, allExpanded: $allExpanded)
+      SimplifiedUSBDataView(usbData: usbData, drives: drives, allExpanded: $allExpanded)
     }
   }
 

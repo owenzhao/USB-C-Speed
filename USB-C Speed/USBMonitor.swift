@@ -12,9 +12,13 @@ import UserNotifications
 class USBMonitor: ObservableObject {
   @Published var usbData: USBData = USBData(spusbHostDataType: [], spThunderboltDataType: [])
   @Published private(set) var bluetoothBattery: (level: Int, isCharging: Bool)?
+  /// 当前挂载的物理硬盘及其健康信息，由后台采集完成后发布。
+  @Published private(set) var drives: [DriveInfo] = []
   private let usbNotificationCenter = USBNotificationCenter()
   // 添加 Combine 订阅存储
   private var cancellables = Set<AnyCancellable>()
+  /// 每次刷新设备递增；晚到的旧采集结果直接丢弃，避免显示已拔出的硬盘。
+  private var driveRefreshGeneration = 0
 
   init() {
     // 使用 Combine 替换 NotificationCenter
@@ -35,14 +39,18 @@ class USBMonitor: ObservableObject {
       }
       .store(in: &cancellables)
 
-    // 初始加载USB和雷电数据
-    loadUSBData()
+    // 初始加载 USB、雷雳和硬盘数据，system_profiler 与 smartctl 都不占主线程。
+    Task { [weak self] in
+      await self?.loadInitialData()
+    }
   }
 
-  private func loadUSBData() {
+  @MainActor
+  private func loadInitialData() async {
     do {
-      self.usbData = try getUSBData()
+      self.usbData = try await fetchUSBData()
       refreshBluetoothBattery()
+      refreshDriveHealth()
     } catch {
       print("加载 USB 和雷电数据时出错：\(error)")
     }
@@ -63,7 +71,7 @@ class USBMonitor: ObservableObject {
   }
 
   // 通过system_profiler同时读取USB设备和雷电设备信息
-  private func listUSBDevices() -> String {
+  private static func listUSBDevices() -> String {
     let task = Process()
     task.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
     task.arguments = ["SPUSBHostDataType", "SPThunderboltDataType", "-json"]
@@ -79,11 +87,33 @@ class USBMonitor: ObservableObject {
     }
   }
 
-  private func getUSBData() throws -> USBData {
+  private static func getUSBData() throws -> USBData {
     let text = listUSBDevices()
     let decoder = JSONDecoder()
     let jsonData = Data(text.utf8)
     return try decoder.decode(USBData.self, from: jsonData)
+  }
+
+  private func fetchUSBData() async throws -> USBData {
+    try await Task.detached(priority: .userInitiated) {
+      try Self.getUSBData()
+    }.value
+  }
+
+  /// 设备树更新后在后台读取硬盘健康；先清空旧盘，采集完成后只在仍是这一轮刷新时发布。
+  @MainActor
+  private func refreshDriveHealth() {
+    driveRefreshGeneration += 1
+    let generation = driveRefreshGeneration
+    drives = []
+
+    Task.detached(priority: .utility) {
+      let collected = DiskHealthCollector.collect(executable: DiskHealthCollector.bundledSmartctlURL())
+      await MainActor.run { [weak self] in
+        guard let self, self.driveRefreshGeneration == generation else { return }
+        self.drives = collected
+      }
+    }
   }
 
   // 对比新、旧两个USBData，看是添加了设备还是移除了设备，然后返回结果
@@ -202,9 +232,11 @@ class USBMonitor: ObservableObject {
   func updateDevices() async {
     do {
       let oldData = self.usbData
-      self.usbData = try getUSBData()
+      let newData = try await fetchUSBData()
+      self.usbData = newData
       refreshBluetoothBattery()
-      let (state, devices) = compareUSBData(newData: self.usbData, oldData: oldData)
+      refreshDriveHealth()
+      let (state, devices) = compareUSBData(newData: newData, oldData: oldData)
 
       guard state != .noChange else {
         print("没有设备变化")

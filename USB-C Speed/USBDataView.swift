@@ -10,9 +10,10 @@ import SwiftUI
 // MARK: - USBDataView
 struct USBDataView: View {
   let usbData: USBData
+  var drives: [DriveInfo] = []
   @Binding var allExpanded: Bool
 
   var body: some View {
-    USBTreeView(usbData: usbData, isDetailed: true, allExpanded: $allExpanded)
+    USBTreeView(usbData: usbData, isDetailed: true, drives: drives, allExpanded: $allExpanded)
   }
 }

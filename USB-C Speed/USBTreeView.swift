@@ -51,12 +51,20 @@ enum USBTreeVerbosity {
 struct USBTreeView: View {
   let usbData: USBData
   var isDetailed = false
+  /// 当前所有外接物理硬盘的健康信息，按 USB locationID / 雷雳 switch UID 挂到设备节点下。
+  var drives: [DriveInfo] = []
   /// 顶部「展开全部 / 收起全部」的一次性广播：值变化时每个节点跟随。
   @Binding var allExpanded: Bool
 
-  init(usbData: USBData, isDetailed: Bool = false, allExpanded: Binding<Bool> = .constant(false)) {
+  init(
+    usbData: USBData,
+    isDetailed: Bool = false,
+    drives: [DriveInfo] = [],
+    allExpanded: Binding<Bool> = .constant(false)
+  ) {
     self.usbData = usbData
     self.isDetailed = isDetailed
+    self.drives = drives
     self._allExpanded = allExpanded
   }
 
@@ -80,6 +88,7 @@ struct USBTreeView: View {
           USBHostNodeView(
             dataType: usbBuses[index],
             verbosity: verbosity,
+            drives: drives,
             allExpanded: $allExpanded
           )
         }
@@ -88,6 +97,7 @@ struct USBTreeView: View {
           ThunderboltBusNodeView(
             dataType: usbData.spThunderboltDataType[index],
             verbosity: verbosity,
+            drives: drives,
             allExpanded: $allExpanded
           )
         }
@@ -116,13 +126,15 @@ struct USBTreeView: View {
 struct USBHostNodeView: View {
   let dataType: SPUSBHostDataType
   let verbosity: USBTreeVerbosity
+  let drives: [DriveInfo]
   let allExpanded: Binding<Bool>
 
   @State private var isExpanded: Bool
 
-  init(dataType: SPUSBHostDataType, verbosity: USBTreeVerbosity, allExpanded: Binding<Bool>) {
+  init(dataType: SPUSBHostDataType, verbosity: USBTreeVerbosity, drives: [DriveInfo], allExpanded: Binding<Bool>) {
     self.dataType = dataType
     self.verbosity = verbosity
+    self.drives = drives
     self.allExpanded = allExpanded
     _isExpanded = State(initialValue: true)
   }
@@ -148,6 +160,7 @@ struct USBHostNodeView: View {
                 device: devices[index],
                 depth: 1,
                 verbosity: verbosity,
+                drives: drives,
                 allExpanded: allExpanded
               )
             }
@@ -167,15 +180,17 @@ struct USBHostNodeView: View {
 struct ThunderboltBusNodeView: View {
   let dataType: SPThunderboltDataType
   let verbosity: USBTreeVerbosity
+  let drives: [DriveInfo]
   let allExpanded: Binding<Bool>
 
   @State private var isExpanded: Bool
 
-  init(dataType: SPThunderboltDataType, verbosity: USBTreeVerbosity, allExpanded: Binding<Bool>) {
+  init(dataType: SPThunderboltDataType, verbosity: USBTreeVerbosity, drives: [DriveInfo], allExpanded: Binding<Bool>) {
     self.dataType = dataType
     self.verbosity = verbosity
+    self.drives = drives
     self.allExpanded = allExpanded
-    _isExpanded = State(initialValue: false)
+    _isExpanded = State(initialValue: allExpanded.wrappedValue)
   }
 
   private var devices: [ThunderboltDevice] { dataType.items ?? [] }
@@ -202,6 +217,7 @@ struct ThunderboltBusNodeView: View {
                 device: devices[index],
                 depth: 1,
                 verbosity: verbosity,
+                drives: drives,
                 allExpanded: allExpanded
               )
             }
@@ -222,21 +238,31 @@ struct USBDeviceNodeView: View {
   let device: USBDevice
   let depth: Int
   let verbosity: USBTreeVerbosity
+  let drives: [DriveInfo]
   let allExpanded: Binding<Bool>
 
   @State private var isExpanded: Bool
 
-  init(device: USBDevice, depth: Int, verbosity: USBTreeVerbosity, allExpanded: Binding<Bool>) {
+  init(
+    device: USBDevice,
+    depth: Int,
+    verbosity: USBTreeVerbosity,
+    drives: [DriveInfo],
+    allExpanded: Binding<Bool>
+  ) {
     self.device = device
     self.depth = depth
     self.verbosity = verbosity
+    self.drives = drives
     self.allExpanded = allExpanded
-    _isExpanded = State(initialValue: false)
+    _isExpanded = State(initialValue: allExpanded.wrappedValue)
   }
 
   private var children: [USBDevice] { device.items ?? [] }
   private var media: [Media] { device.media ?? [] }
-  private var hasChildren: Bool { !children.isEmpty || !media.isEmpty }
+  /// 系统只把硬盘的整盘节点挂在 USB 控制器下，这里按 locationID 归到对应的 USB 设备上。
+  private var attachedDrives: [DriveInfo] { diskDrives(forUSBDevice: device, in: drives) }
+  private var hasChildren: Bool { !children.isEmpty || !media.isEmpty || !attachedDrives.isEmpty }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -265,6 +291,7 @@ struct USBDeviceNodeView: View {
                 device: children[index],
                 depth: depth + 1,
                 verbosity: verbosity,
+                drives: drives,
                 allExpanded: allExpanded
               )
             }
@@ -285,10 +312,29 @@ struct USBDeviceNodeView: View {
           }
           .padding(.top, treeGroupSpacing)
         }
+
+        attachedDrivesView
       }
     }
     .onChange(of: allExpanded.wrappedValue) { _, newValue in
       isExpanded = newValue
+    }
+  }
+
+  @ViewBuilder
+  private var attachedDrivesView: some View {
+    if !attachedDrives.isEmpty {
+      VStack(alignment: .leading, spacing: treeRowSpacing) {
+        ForEach(attachedDrives) { drive in
+          DriveNodeView(
+            drive: drive,
+            depth: depth + 1,
+            verbosity: verbosity,
+            allExpanded: allExpanded
+          )
+        }
+      }
+      .padding(.top, treeGroupSpacing)
     }
   }
 }
@@ -299,31 +345,42 @@ struct ThunderboltDeviceNodeView: View {
   let device: ThunderboltDevice
   let depth: Int
   let verbosity: USBTreeVerbosity
+  let drives: [DriveInfo]
   let allExpanded: Binding<Bool>
 
   @State private var isExpanded: Bool
 
-  init(device: ThunderboltDevice, depth: Int, verbosity: USBTreeVerbosity, allExpanded: Binding<Bool>) {
+  init(
+    device: ThunderboltDevice,
+    depth: Int,
+    verbosity: USBTreeVerbosity,
+    drives: [DriveInfo],
+    allExpanded: Binding<Bool>
+  ) {
     self.device = device
     self.depth = depth
     self.verbosity = verbosity
+    self.drives = drives
     self.allExpanded = allExpanded
-    _isExpanded = State(initialValue: false)
+    _isExpanded = State(initialValue: allExpanded.wrappedValue)
   }
 
   private var children: [ThunderboltDevice] { device.items ?? [] }
+  /// 雷雳硬盘挂在 NVMe 控制器下，按协议层的 switch UID 归到对应的雷雳设备上。
+  private var attachedDrives: [DriveInfo] { diskDrives(forThunderboltDevice: device, in: drives) }
+  private var hasContent: Bool { !children.isEmpty || !attachedDrives.isEmpty }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      if children.isEmpty {
-        treeLeafRow(name: device.name, speed: thunderboltSpeed(device), depth: depth)
-      } else {
+      if hasContent {
         treeNodeRow(
           name: device.name,
           speed: thunderboltSpeed(device),
           depth: depth,
           isExpanded: $isExpanded
         )
+      } else {
+        treeLeafRow(name: device.name, speed: thunderboltSpeed(device), depth: depth)
       }
 
       if isExpanded {
@@ -334,6 +391,21 @@ struct ThunderboltDeviceNodeView: View {
             ForEach(children.indices, id: \.self) { index in
               ThunderboltDeviceNodeView(
                 device: children[index],
+                depth: depth + 1,
+                verbosity: verbosity,
+                drives: drives,
+                allExpanded: allExpanded
+              )
+            }
+          }
+          .padding(.top, treeGroupSpacing)
+        }
+
+        if !attachedDrives.isEmpty {
+          VStack(alignment: .leading, spacing: treeRowSpacing) {
+            ForEach(attachedDrives) { drive in
+              DriveNodeView(
+                drive: drive,
                 depth: depth + 1,
                 verbosity: verbosity,
                 allExpanded: allExpanded
@@ -365,7 +437,7 @@ struct MediaNodeView: View {
     self.depth = depth
     self.verbosity = verbosity
     self.allExpanded = allExpanded
-    _isExpanded = State(initialValue: false)
+    _isExpanded = State(initialValue: allExpanded.wrappedValue)
   }
 
   private var volumes: [Volume] { media.volumes ?? [] }
@@ -410,6 +482,44 @@ struct VolumeNodeView: View {
     VStack(alignment: .leading, spacing: 0) {
       treeLeafRow(name: volume.name, speed: nil, depth: depth)
       treePropertyRows(rows: volumeProperties(volume, verbosity: verbosity), depth: depth + 1)
+    }
+  }
+}
+
+// MARK: - 硬盘健康
+
+/// 物理硬盘节点：健康状态和 SSD 磨损与容量、温度等信息放在同一块属性里。
+struct DriveNodeView: View {
+  let drive: DriveInfo
+  let depth: Int
+  let verbosity: USBTreeVerbosity
+  let allExpanded: Binding<Bool>
+
+  @State private var isExpanded: Bool
+
+  init(drive: DriveInfo, depth: Int, verbosity: USBTreeVerbosity, allExpanded: Binding<Bool>) {
+    self.drive = drive
+    self.depth = depth
+    self.verbosity = verbosity
+    self.allExpanded = allExpanded
+    _isExpanded = State(initialValue: allExpanded.wrappedValue)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      treeNodeRow(
+        name: drive.model ?? drive.bsdName,
+        speed: nil,
+        depth: depth,
+        isExpanded: $isExpanded
+      )
+
+      if isExpanded {
+        treePropertyRows(rows: driveProperties(drive, verbosity: verbosity), depth: depth + 1)
+      }
+    }
+    .onChange(of: allExpanded.wrappedValue) { _, newValue in
+      isExpanded = newValue
     }
   }
 }
@@ -692,6 +802,78 @@ private func volumeProperties(_ volume: Volume, verbosity: USBTreeVerbosity) -> 
     }
   }
   return rows
+}
+
+/// 硬盘属性：健康状态、SSD 磨损、累计写入量、备用块和通电信息都直接显示。
+/// 详细模式再补充协议和 BSD 名称。读不到的字段直接省略，
+/// 但 SSD 的磨损度始终保留一行，读不到时显示“不可用”。
+private func driveProperties(_ drive: DriveInfo, verbosity: USBTreeVerbosity) -> [USBPropertyItem] {
+  var rows: [USBPropertyItem] = []
+  rows.append(USBPropertyItem("Health", driveHealthText(drive.health)))
+  if drive.isSolidState {
+    rows.append(USBPropertyItem("Wear Used", drivePercentText(drive.wearUsedPercent)))
+  }
+  if let capacityBytes = drive.capacityBytes {
+    rows.append(USBPropertyItem("Capacity", driveByteText(capacityBytes)))
+  }
+  if let written = drive.dataWrittenBytes {
+    rows.append(USBPropertyItem("Data Written", driveByteText(Int64(clamping: written))))
+  }
+  if let spare = drive.availableSparePercent {
+    rows.append(USBPropertyItem("Available Spare", drivePercentText(spare)))
+  }
+  if let threshold = drive.spareThresholdPercent {
+    rows.append(USBPropertyItem("Spare Threshold", drivePercentText(threshold)))
+  }
+  if let temperature = drive.temperatureCelsius {
+    rows.append(USBPropertyItem("Temperature", "\(temperature) °C"))
+  }
+  if let hours = drive.powerOnHours {
+    rows.append(USBPropertyItem("Power On Hours", String(format: String(localized: "%@ hours"), hours.formatted())))
+  }
+  if let cycles = drive.powerCycles {
+    rows.append(USBPropertyItem("Power Cycles", cycles.formatted()))
+  }
+  if let shutdowns = drive.unsafeShutdowns {
+    rows.append(USBPropertyItem("Unsafe Shutdowns", shutdowns.formatted()))
+  }
+  if let errors = drive.mediaErrors {
+    rows.append(USBPropertyItem("Media Errors", errors.formatted()))
+  }
+  if let sectors = drive.reallocatedSectors {
+    rows.append(USBPropertyItem("Reallocated Sectors", sectors))
+  }
+  if let sectors = drive.pendingSectors {
+    rows.append(USBPropertyItem("Pending Sectors", sectors))
+  }
+  if let sectors = drive.uncorrectableSectors {
+    rows.append(USBPropertyItem("Uncorrectable", sectors))
+  }
+
+  if verbosity == .all {
+    if let protocolName = drive.protocolName {
+      rows.append(USBPropertyItem("Protocol", protocolName))
+    }
+    rows.append(USBPropertyItem("BSD Name", drive.bsdName))
+  }
+  return rows
+}
+
+private func driveHealthText(_ status: DriveHealthStatus) -> String {
+  switch status {
+  case .passed: String(localized: "Passed")
+  case .failed: String(localized: "Failed")
+  case .unavailable: String(localized: "Unavailable")
+  }
+}
+
+private func drivePercentText(_ value: Int?) -> String {
+  guard let value else { return String(localized: "Unavailable") }
+  return (Double(value) / 100).formatted(.percent.precision(.fractionLength(0)))
+}
+
+private func driveByteText(_ bytes: Int64) -> String {
+  ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 }
 
 // MARK: - 名称与取值

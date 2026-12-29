@@ -66,6 +66,7 @@ struct USB_C_SpeedApp: App {
     MenuBarExtra {
       MenuBarRootView(
         usbData: usbMonitor.usbData,
+        drives: usbMonitor.drives,
         onCheckForUpdates: {
           appDelegate.updaterController.checkForUpdates(nil)
         }

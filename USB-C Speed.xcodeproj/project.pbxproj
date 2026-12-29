@@ -8,9 +8,31 @@
 
 /* Begin PBXBuildFile section */
 		DCAAB0012F4D0001005D28E9 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = DCAAB0022F4D0001005D28E9 /* Sparkle */; };
+		DCAAB0132F4D0001005D28E9 /* smartctl in Copy smartctl */ = {isa = PBXBuildFile; fileRef = DCAAB0102F4D0001005D28E9 /* smartctl */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		DCAAB0142F4D0001005D28E9 /* COPYING in Copy smartctl */ = {isa = PBXBuildFile; fileRef = DCAAB0112F4D0001005D28E9 /* COPYING */; };
+		DCAAB0152F4D0001005D28E9 /* THIRD_PARTY_NOTICES.md in Copy smartctl */ = {isa = PBXBuildFile; fileRef = DCAAB0122F4D0001005D28E9 /* THIRD_PARTY_NOTICES.md */; };
 /* End PBXBuildFile section */
 
+/* Begin PBXCopyFilesBuildPhase section */
+		DCAAB0162F4D0001005D28E9 /* Copy smartctl */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = smartmontools;
+			dstSubfolderSpec = 7;
+			files = (
+				DCAAB0132F4D0001005D28E9 /* smartctl in Copy smartctl */,
+				DCAAB0142F4D0001005D28E9 /* COPYING in Copy smartctl */,
+				DCAAB0152F4D0001005D28E9 /* THIRD_PARTY_NOTICES.md in Copy smartctl */,
+			);
+			name = "Copy smartctl";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
+		DCAAB0102F4D0001005D28E9 /* smartctl */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = smartctl; sourceTree = "<group>"; };
+		DCAAB0112F4D0001005D28E9 /* COPYING */ = {isa = PBXFileReference; lastKnownFileType = text; path = COPYING; sourceTree = "<group>"; };
+		DCAAB0122F4D0001005D28E9 /* THIRD_PARTY_NOTICES.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = THIRD_PARTY_NOTICES.md; sourceTree = "<group>"; };
 		DCF6538D2CE016FB0033CF66 /* USB-C Speed.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "USB-C Speed.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -34,9 +56,28 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		DCAAB0172F4D0001005D28E9 /* Third-Party */ = {
+			isa = PBXGroup;
+			children = (
+				DCAAB0182F4D0001005D28E9 /* smartmontools */,
+				DCAAB0122F4D0001005D28E9 /* THIRD_PARTY_NOTICES.md */,
+			);
+			name = "Third-Party";
+			sourceTree = "<group>";
+		};
+		DCAAB0182F4D0001005D28E9 /* smartmontools */ = {
+			isa = PBXGroup;
+			children = (
+				DCAAB0102F4D0001005D28E9 /* smartctl */,
+				DCAAB0112F4D0001005D28E9 /* COPYING */,
+			);
+			path = vendor/smartmontools;
+			sourceTree = "<group>";
+		};
 		DCF653842CE016FB0033CF66 = {
 			isa = PBXGroup;
 			children = (
+				DCAAB0172F4D0001005D28E9 /* Third-Party */,
 				DCF6538F2CE016FB0033CF66 /* USB-C Speed */,
 				DCF6538E2CE016FB0033CF66 /* Products */,
 			);
@@ -60,6 +101,7 @@
 				DCF653892CE016FB0033CF66 /* Sources */,
 				DCF6538A2CE016FB0033CF66 /* Frameworks */,
 				DCF6538B2CE016FB0033CF66 /* Resources */,
+				DCAAB0162F4D0001005D28E9 /* Copy smartctl */,
 			);
 			buildRules = (
 			);
@@ -271,7 +313,7 @@
 				CODE_SIGN_ENTITLEMENTS = "USB-C Speed/USB_C_Speed.entitlements";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 23;
+				CURRENT_PROJECT_VERSION = 24;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_ASSET_PATHS = "\"USB-C Speed/Preview Content\"";
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -284,7 +326,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 2.3.2;
+				MARKETING_VERSION = 2.4.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.parussoft.USB-C-Speed";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -300,7 +342,7 @@
 				CODE_SIGN_ENTITLEMENTS = "USB-C Speed/USB_C_Speed.entitlements";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 23;
+				CURRENT_PROJECT_VERSION = 24;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_ASSET_PATHS = "\"USB-C Speed/Preview Content\"";
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -313,7 +355,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 2.3.2;
+				MARKETING_VERSION = 2.4.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.parussoft.USB-C-Speed";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
